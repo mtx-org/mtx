@@ -1,5 +1,6 @@
 /* Copyright 2000 Enhanced Software Technologies Inc.
  * Copyright 2007-2008 by Robert Nelson <robertn@the-nelsons.org>
+ * Copyright 2026 Red Hat
  *   Released under terms of the GNU General Public License as
  * required by the license on 'mtxl.c'.
  * $Date: 2008-08-19 03:03:38 -0700 (Tue, 19 Aug 2008) $
@@ -95,6 +96,12 @@ static char *PeripheralDeviceType[32] =
 };
 
 
+
+/* Response codes of fixed format sense data, the only format that
+ * RequestSense_T describes.
+ */
+#define SENSE_CURRENT	0x70
+#define SENSE_DEFERRED	0x71
 
 /* we call it MediumChangerFD for history reasons, sigh. */
 
@@ -916,28 +923,51 @@ void ReadPosition(DEVICE_TYPE fd)
  * is currently ready to read or write.
  */
 
-int TestUnitReady(DEVICE_TYPE fd)
+/* The sense data is returned so the caller can tell why the unit is not
+ * ready.
+ */
+int TestUnitReady(DEVICE_TYPE fd, RequestSense_T *sense)
 {
-	RequestSense_T sense;
 	CDB_T CDB;
 	unsigned char buffer[6];
+	int tries;
 
-	CDB[0] = 0x00;		/* TEST_UNIT_READY */
-	CDB[1] = 0;
-	CDB[2] = 0;
-	CDB[3] = 0;			/* 1-5 all unused. */
-	CDB[4] = 0;
-	CDB[5] = 0;
-
-	slow_bzero((char *)&sense,sizeof(RequestSense_T));
-	if (SCSI_ExecuteCommand(fd,Input,&CDB,6,buffer,0,&sense)!=0)
+	for (tries = 0; tries < 2; tries++)
 	{
-		printf("Ready: no\n");
-		return 0;
+		CDB[0] = 0x00;		/* TEST_UNIT_READY */
+		CDB[1] = 0;
+		CDB[2] = 0;
+		CDB[3] = 0;			/* 1-5 all unused. */
+		CDB[4] = 0;
+		CDB[5] = 0;
+
+		slow_bzero((char *)sense,sizeof(RequestSense_T));
+		if (SCSI_ExecuteCommand(fd,Input,&CDB,6,buffer,0,sense)==0)
+		{
+			printf("Ready: yes\n");
+			return 1;
+		}
+
+		/* NO SENSE or RECOVERED ERROR: the command completed. */
+		if (sense->ErrorCode == SENSE_CURRENT && sense->SenseKey <= 0x01)
+		{
+			printf("Ready: yes\n");
+			return 1;
+		}
+
+		/* A UNIT ATTENTION (e.g. a cartridge was just loaded) or an error
+		 * from an earlier command was reported instead of running the
+		 * command, so try it once more.
+		 */
+		if (sense->ErrorCode != SENSE_DEFERRED &&
+			(sense->ErrorCode != SENSE_CURRENT || sense->SenseKey != 0x06))
+		{
+			break;
+		}
 	}
 
-	printf("Ready: yes\n");
-	return 1;
+	printf("Ready: no\n");
+	return 0;
 }
 
 /* We write a filemarks of 0 before going to grab position, in order
@@ -991,6 +1021,7 @@ static void ReportIDLun(DEVICE_TYPE fd)
 int main(int argc, char **argv)
 {
 	DEVICE_TYPE fd;
+	RequestSense_T sense;
 	char *filename;
 
 	argv0=argv[0];
@@ -1019,7 +1050,7 @@ int main(int argc, char **argv)
 #endif
 
 	/* okay, we should only report position if the unit is ready :-(. */
-	if (TestUnitReady(fd))
+	if (TestUnitReady(fd, &sense))
 	{
 		ReportCompressionPage(fd); 
 		ReadPosition(fd); 
