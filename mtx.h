@@ -229,7 +229,8 @@ typedef enum { Input, Output } Direction_T;
 #endif
 
 
-typedef unsigned char CDB_T[12];
+/* Big enough for a 16 byte CDB (e.g. READ ATTRIBUTE). */
+typedef unsigned char CDB_T[16];
 
 
 typedef struct Inquiry

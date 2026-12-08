@@ -261,6 +261,13 @@ int SCSI_ExecuteCommand(DEVICE_TYPE DeviceFD,
 	struct sg_header *Header; /* we actually point this into Command... */
 	struct sg_header *ResultHeader; /* we point this into ResultBuf... */
 
+	/* The old sg interface only knows about 6, 10 and 12 byte CDBs. */
+	if (CDB_Length > 12)
+	{
+		memset(RequestSense, 0, sizeof(RequestSense_T));
+		return -1;
+	}
+
 	/* First, see if we need to set our SCSI timeout to something different */
 	if (sg_timeout != SG_SCSI_DEFAULT_TIMEOUT)
 	{

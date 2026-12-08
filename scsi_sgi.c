@@ -56,6 +56,13 @@ int SCSI_ExecuteCommand(DEVICE_TYPE DeviceFD,
 	dsreq_t *dsp = (dsreq_t *) DeviceFD;
 	int Result;
 	memset(RequestSense, 0, sizeof(RequestSense_T));
+
+	/* dslib's command buffer only holds CDBs of up to 12 bytes. */
+	if (CDB_Length > 12)
+	{
+		return -1;
+	}
+
 	memcpy(CMDBUF(dsp), CDB, CDB_Length);
 
 	if (Direction == Input)
