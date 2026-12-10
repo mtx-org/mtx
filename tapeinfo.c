@@ -1,5 +1,6 @@
 /* Copyright 2000 Enhanced Software Technologies Inc.
  * Copyright 2007-2008 by Robert Nelson <robertn@the-nelsons.org>
+ * Copyright 2026 Red Hat
  *   Released under terms of the GNU General Public License as
  * required by the license on 'mtxl.c'.
  * $Date: 2008-08-19 03:03:38 -0700 (Tue, 19 Aug 2008) $
@@ -44,6 +45,13 @@
  * Read Block Limits command:
  *    MinBlock:<#>  -- Minimum block size.
  *    MaxBlock:<#>  -- Maximum block size. 
+ *
+ * Read Attribute: Medium Auxiliary Memory (if the cartridge has it),
+ * always printed last:
+ *    CartridgeLoadCount:<#>
+ *    CartridgeSerialNumber:'<string>'
+ *    Cartridge<name>:<value> -- one line per attribute, see MAMAttributes[].
+ *    CartridgeAttribute[0x<id>]:<value> -- attributes we have no name for.
  */
 
 #include <stdio.h>
@@ -52,6 +60,9 @@
 #include "mtxl.h"
 
 char	*argv0;
+
+/* INQUIRY vendor, without trailing spaces. */
+static char InquiryVendor[9];
 
 void usage(void)
 {
@@ -96,6 +107,12 @@ static char *PeripheralDeviceType[32] =
 
 
 
+/* Response codes of fixed format sense data, the only format that
+ * RequestSense_T describes.
+ */
+#define SENSE_CURRENT	0x70
+#define SENSE_DEFERRED	0x71
+
 /* we call it MediumChangerFD for history reasons, sigh. */
 
 /* now to print inquiry information: Copied from other one.... */
@@ -118,6 +135,10 @@ static void ReportInquiry(DEVICE_TYPE MediumChangerFD)
 	printf("Vendor ID: '");
 	for (i = 0; i < sizeof(Inquiry->VendorIdentification); i++)
 		printf("%c", Inquiry->VendorIdentification[i]);
+
+	memcpy(InquiryVendor, Inquiry->VendorIdentification, sizeof(Inquiry->VendorIdentification));
+	for (i = sizeof(Inquiry->VendorIdentification); i > 0 && InquiryVendor[i - 1] == ' '; i--)
+		InquiryVendor[i - 1] = '\0';
 
 	printf("'\nProduct ID: '");
 	for (i = 0; i < sizeof(Inquiry->ProductIdentification); i++)
@@ -779,6 +800,568 @@ static void ReportPartitionPage(DEVICE_TYPE fd)
 	free(partition_page);
 }
 
+/* Medium Auxiliary Memory (MAM), the memory chip in the cartridge. This is
+ * read with READ ATTRIBUTE (8Ch) which returns a list of attributes, each
+ * with a 5 byte header (identifier, read only bit, format, length) followed
+ * by its value.
+ *
+ * We first ask for the list of attributes the cartridge has (ATTRIBUTE
+ * LIST) and then for their values (ATTRIBUTE VALUES) starting at the first
+ * one listed. Starting at 0000h does not work on every cartridge: on a
+ * never-written LTO-3 tape the list starts at 0003h, and asking for a
+ * missing attribute is rejected with ILLEGAL REQUEST.
+ *
+ * The list is also used to check the values: 
+ * At least with a Quantum LTO-3 it's seen to put stray bytes between
+ * attributes, after which the attribute lengths no longer lead to the next
+ * attribute. When that happens we keep what we have and ask again starting at
+ * the next attribute we have not printed yet.
+ */
+
+#define MAM_BUFFER_SIZE			8192	/* first try, plenty for LTO-1 to LTO-10 */
+#define MAM_MAX_BUFFER_SIZE		65536	/* never ask for more than this */
+
+#define MAM_ATTRIBUTE_VALUES		0x00	/* READ ATTRIBUTE service actions */
+#define MAM_ATTRIBUTE_LIST		0x01
+
+#define MAM_FORMAT_ASCII		0x01	/* FORMAT field of an attribute */
+#define MAM_FORMAT_TEXT			0x02
+
+/* How to print an attribute's value. */
+#define MAM_HEX				0	/* hex digits */
+#define MAM_DEC				1	/* unsigned big endian number */
+#define MAM_STRING			2	/* ASCII or TEXT */
+#define MAM_DENSITY			3	/* density code, in hex */
+#define MAM_VENDOR_SERIAL		4	/* 8 byte vendor, 32 byte serial number */
+#define MAM_BLOCK			5	/* logical block, all ones = none */
+#define MAM_USAGE			6	/* medium or partition usage history */
+#define MAM_MEDIUM_TYPE			7	/* data, cleaning or WORM */
+#define MAM_WIDTH			8	/* tenths of a millimetre */
+
+struct mam_attribute
+{
+	int id;
+	char *vendor;	/* NULL if standard, else only for this INQUIRY vendor */
+	int type;
+	char *name;
+};
+
+static struct mam_attribute MAMAttributes[] =
+{
+	/* Device type attributes, kept up to date by the drive. */
+	{ 0x0000, NULL, MAM_DEC, "CartridgeRemainingCapacityMiB" },
+	{ 0x0001, NULL, MAM_DEC, "CartridgeMaximumCapacityMiB" },
+	{ 0x0002, NULL, MAM_HEX, "CartridgeTapeAlertFlags" },
+	{ 0x0003, NULL, MAM_DEC, "CartridgeLoadCount" },
+	{ 0x0004, NULL, MAM_DEC, "CartridgeMemoryRemaining" },
+	{ 0x0005, NULL, MAM_STRING, "CartridgeFormattedAssigningOrganization" },
+	{ 0x0006, NULL, MAM_DENSITY, "CartridgeFormattedDensityCode" },
+	{ 0x0007, NULL, MAM_DEC, "CartridgeInitializationCount" },
+	{ 0x0008, NULL, MAM_STRING, "CartridgeVolumeIdentifier" },
+	{ 0x0009, NULL, MAM_DEC, "CartridgeVolumeChangeReference" },
+	{ 0x020A, NULL, MAM_VENDOR_SERIAL, "CartridgeDeviceAtLastLoad" },
+	{ 0x020B, NULL, MAM_VENDOR_SERIAL, "CartridgeDeviceAtLoad-1" },
+	{ 0x020C, NULL, MAM_VENDOR_SERIAL, "CartridgeDeviceAtLoad-2" },
+	{ 0x020D, NULL, MAM_VENDOR_SERIAL, "CartridgeDeviceAtLoad-3" },
+	{ 0x0220, NULL, MAM_DEC, "CartridgeTotalWrittenMiB" },
+	{ 0x0221, NULL, MAM_DEC, "CartridgeTotalReadMiB" },
+	{ 0x0222, NULL, MAM_DEC, "CartridgeLoadWrittenMiB" },
+	{ 0x0223, NULL, MAM_DEC, "CartridgeLoadReadMiB" },
+	{ 0x0224, NULL, MAM_BLOCK, "CartridgeFirstEncryptedBlock" },
+	{ 0x0225, NULL, MAM_BLOCK, "CartridgeFirstUnencryptedBlock" },
+	{ 0x0340, NULL, MAM_USAGE, "CartridgeUsage" },
+	{ 0x0341, NULL, MAM_USAGE, "CartridgePartitionUsage" },
+
+	/* Medium type attributes, written when the cartridge is made. */
+	{ 0x0400, NULL, MAM_STRING, "CartridgeManufacturer" },
+	{ 0x0401, NULL, MAM_STRING, "CartridgeSerialNumber" },
+	{ 0x0402, NULL, MAM_DEC, "CartridgeLengthMeters" },
+	{ 0x0403, NULL, MAM_WIDTH, "CartridgeWidthMM" },
+	{ 0x0404, NULL, MAM_STRING, "CartridgeAssigningOrganization" },
+	{ 0x0405, NULL, MAM_DENSITY, "CartridgeDensityCode" },
+	{ 0x0406, NULL, MAM_STRING, "CartridgeManufactureDate" },
+	{ 0x0407, NULL, MAM_DEC, "CartridgeMemoryCapacity" },
+	{ 0x0408, NULL, MAM_MEDIUM_TYPE, "CartridgeType" },
+	{ 0x0409, NULL, MAM_DEC, "CartridgeTypeInformation" },
+	{ 0x040A, NULL, MAM_HEX, "CartridgeNumericSerialNumber" },
+	{ 0x0500, NULL, MAM_HEX, "CartridgeSupportedDensityCodes" },
+
+	/* Host type attributes, written by backup applications. */
+	{ 0x0800, NULL, MAM_STRING, "CartridgeApplicationVendor" },
+	{ 0x0801, NULL, MAM_STRING, "CartridgeApplicationName" },
+	{ 0x0802, NULL, MAM_STRING, "CartridgeApplicationVersion" },
+	{ 0x0803, NULL, MAM_STRING, "CartridgeUserTextLabel" },
+	{ 0x0804, NULL, MAM_STRING, "CartridgeDateTimeLastWritten" },
+	{ 0x0805, NULL, MAM_DEC, "CartridgeTextLocalizationIdentifier" },
+	{ 0x0806, NULL, MAM_STRING, "CartridgeBarcode" },
+	{ 0x0807, NULL, MAM_STRING, "CartridgeOwningHostTextualName" },
+	{ 0x0808, NULL, MAM_STRING, "CartridgeMediaPool" },
+	{ 0x0809, NULL, MAM_STRING, "CartridgePartitionUserTextLabel" },
+	{ 0x080A, NULL, MAM_DEC, "CartridgeLoadUnloadAtPartition" },
+	{ 0x080B, NULL, MAM_STRING, "CartridgeApplicationFormatVersion" },
+	{ 0x080C, NULL, MAM_HEX, "CartridgeVolumeCoherencyInformation" },
+	{ 0x0820, NULL, MAM_HEX, "CartridgeGUID" },
+	{ 0x0821, NULL, MAM_HEX, "CartridgeMediaPoolGUID" },
+
+	/* Vendor specific attributes. */
+	{ 0x0C00, "IBM", MAM_DEC, "CartridgeEODValidity" },
+	{ 0x1000, "IBM", MAM_HEX, "CartridgeUniqueIdentity" },
+	{ 0x1000, "QUANTUM", MAM_HEX, "CartridgeUniqueIdentity" },
+	{ 0x1001, "IBM", MAM_HEX, "CartridgeAltUniqueIdentity" },
+	{ 0x1002, "IBM", MAM_HEX, "CartridgeUserDefinedIdentity" },
+	{ 0x1010, "IBM", MAM_DEC, "CartridgeOptimizationNeeded" },
+	{ 0x1011, "IBM", MAM_DEC, "CartridgeOptimizationVersion" },
+	{ 0x1100, "IBM", MAM_DEC, "CartridgeTotalTapeMotionMeters" },
+
+	{ -1, NULL, 0, NULL }
+};
+
+/* The counters in the MEDIUM USAGE HISTORY (0340h, 6 bytes each) and
+ * PARTITION USAGE HISTORY (0341h, 4 bytes each) attributes.
+ */
+#define MAM_USAGE_FIELDS	15
+
+static char *MAMUsageFields[MAM_USAGE_FIELDS] =
+{
+	"CurrentWrittenMiB",
+	"CurrentWriteRetries",
+	"CurrentReadMiB",
+	"CurrentReadRetries",
+	"PreviousWrittenMiB",
+	"PreviousWriteRetries",
+	"PreviousReadMiB",
+	"PreviousReadRetries",
+	"TotalWrittenMiB",
+	"TotalWriteRetries",
+	"TotalReadMiB",
+	"TotalReadRetries",
+	"LoadCount",
+	"ChangePartitionCount",
+	"PartitionInitializeCount"
+};
+
+/* The attribute identifiers from ATTRIBUTE LIST and count of which we
+ * have printed.
+ */
+struct mam_list
+{
+	int count;
+	int *id;
+	char *printed;
+};
+
+static struct mam_attribute *LookupMAMAttribute(int id)
+{
+	struct mam_attribute *attr;
+
+	for (attr = MAMAttributes; attr->id >= 0; attr++)
+	{
+		if (attr->id == id &&
+			(attr->vendor == NULL || strcmp(attr->vendor, InquiryVendor) == 0))
+		{
+			return attr;
+		}
+	}
+	return NULL;
+}
+
+/* Print an unsigned big endian number of up to 8 bytes in decimal. This is
+ * so we do not need a 64 bit type or a printf(), older MinGW support is 
+ * kept.
+ */
+static void PrintMAMNumber(unsigned char *value, int length)
+{
+	unsigned char number[8];
+	char digits[21];		/* 2^64 - 1 has 20 digits */
+	int i, pos, remainder, more;
+
+	memcpy(number, value, length);
+	pos = sizeof(digits) - 1;
+	digits[pos] = '\0';
+
+	do
+	{
+		remainder = 0;
+		more = 0;
+		for (i = 0; i < length; i++)
+		{
+			remainder = (remainder << 8) + number[i];
+			number[i] = remainder / 10;
+			remainder = remainder % 10;
+			if (number[i] != 0)
+				more = 1;
+		}
+		digits[--pos] = '0' + remainder;
+	}
+	while (more);
+
+	printf("%s", &digits[pos]);
+}
+
+/* Is every byte 0xff, apart from the last which is 'last' */
+static int MAMAllOnes(unsigned char *value, int length, int last)
+{
+	int i;
+
+	for (i = 0; i < length - 1; i++)
+	{
+		if (value[i] != 0xff)
+			return 0;
+	}
+	return value[length - 1] == last;
+}
+
+static void PrintMAMHex(unsigned char *value, int length)
+{
+	int i;
+
+	if (length > 0)
+		printf("0x");
+
+	for (i = 0; i < length; i++)
+		printf("%02x", value[i]);
+}
+
+/* ASCII and TEXT values are padded with spaces, but spec allows padding
+ * with NULs, so string ends at the first NUL and trailing spaces are
+ * dropped.
+ */
+static int MAMStringLength(unsigned char *value, int length)
+{
+	int end;
+
+	for (end = 0; end < length && value[end] != 0; end++)
+		;
+
+	while (end > 0 && value[end - 1] == ' ')
+		end--;
+
+	return end;
+}
+
+/* Print a string without quotes, anything not printable ASCII as '?'. */
+static void PrintMAMString(unsigned char *value, int length)
+{
+	int i, end;
+
+	end = MAMStringLength(value, length);
+	for (i = 0; i < end; i++)
+		putchar(value[i] >= 0x20 && value[i] < 0x7f ? value[i] : '?');
+}
+
+static void PrintMAMAttribute(int id, int format, unsigned char *value, int length)
+{
+	struct mam_attribute *attr;
+	unsigned long width;
+	int i, size;
+
+	attr = LookupMAMAttribute(id);
+
+	if (attr == NULL)
+	{
+		printf("CartridgeAttribute[0x%04x]: ", id);
+		if (format == MAM_FORMAT_ASCII || format == MAM_FORMAT_TEXT)
+		{
+			putchar('\'');
+			PrintMAMString(value, length);
+			putchar('\'');
+		}
+		else
+		{
+			PrintMAMHex(value, length);
+		}
+		putchar('\n');
+		return;
+	}
+
+	if (attr->type == MAM_USAGE && (length == 90 || length == 60))
+	{
+		size = length / MAM_USAGE_FIELDS;
+		for (i = 0; i < MAM_USAGE_FIELDS; i++)
+		{
+			printf("%s%s: ", attr->name, MAMUsageFields[i]);
+			PrintMAMNumber(value + i * size, size);
+			putchar('\n');
+		}
+		return;
+	}
+
+	printf("%s: ", attr->name);
+
+	/* Anything that is not the size we expect is printed in hex. */
+	switch (attr->type)
+	{
+	case MAM_STRING:
+		putchar('\'');
+		PrintMAMString(value, length);
+		putchar('\'');
+		break;
+
+	case MAM_VENDOR_SERIAL:
+		if (length != 40)
+		{
+			PrintMAMHex(value, length);
+			break;
+		}
+		putchar('\'');
+		PrintMAMString(value, 8);
+		if (MAMStringLength(value, 8) > 0 && MAMStringLength(value + 8, 32) > 0)
+			putchar(' ');
+		PrintMAMString(value + 8, 32);
+		putchar('\'');
+		break;
+
+	case MAM_DEC:
+		if (length < 1 || length > 8)
+			PrintMAMHex(value, length);
+		else
+			PrintMAMNumber(value, length);
+		break;
+
+	case MAM_DENSITY:
+		if (length != 1)
+			PrintMAMHex(value, length);
+		else
+			printf("0x%02x", value[0]);
+		break;
+
+	case MAM_BLOCK:
+		if (length != 8)
+			PrintMAMHex(value, length);
+		else if (MAMAllOnes(value, length, 0xff))
+			printf("none");
+		else if (MAMAllOnes(value, length, 0xfe))
+			printf("unknown");
+		else
+			PrintMAMNumber(value, length);
+		break;
+
+	case MAM_MEDIUM_TYPE:
+		if (length != 1)
+			PrintMAMHex(value, length);
+		else if (value[0] == 0x00)
+			printf("data");
+		else if (value[0] == 0x01)
+			printf("cleaning");
+		else if (value[0] == 0x80)
+			printf("WORM");
+		else
+			printf("0x%02x", value[0]);
+		break;
+
+	case MAM_WIDTH:
+		if (length < 1 || length > 4)
+			PrintMAMHex(value, length);
+		else
+		{
+			width = 0;
+			for (i = 0; i < length; i++)
+				width = (width << 8) + value[i];
+			printf("%lu.%lu", width / 10, width % 10);
+		}
+		break;
+
+	default:
+		PrintMAMHex(value, length);
+		break;
+	}
+	putchar('\n');
+}
+
+/* Send READ ATTRIBUTE. Returns the parameter data and its usable length.
+ * This is never more than we allocated or NULL if the command failed.
+ * If the data does not fit, ask again once with a bigger buffer.
+ */
+static unsigned char *RequestReadAttribute(DEVICE_TYPE fd, int service_action,
+											int first_id, int *length,
+											RequestSense_T *sense)
+{
+	CDB_T CDB;
+	unsigned char *buffer;
+	unsigned long available;
+	int alloc_len = MAM_BUFFER_SIZE;
+	int pass;
+
+	for (pass = 0; ; pass++)
+	{
+		buffer = xzmalloc(alloc_len);
+
+		CDB[0] = 0x8c;				/* READ ATTRIBUTE */
+		CDB[1] = service_action;
+		CDB[2] = 0;				/* obsolete / element address */
+		CDB[3] = 0;
+		CDB[4] = 0;
+		CDB[5] = 0;				/* logical volume number */
+		CDB[6] = 0;				/* reserved */
+		CDB[7] = 0;				/* partition number */
+		CDB[8] = (first_id >> 8) & 0xff;	/* first attribute identifier */
+		CDB[9] = first_id & 0xff;
+		CDB[10] = (alloc_len >> 24) & 0xff;	/* allocation length */
+		CDB[11] = (alloc_len >> 16) & 0xff;
+		CDB[12] = (alloc_len >> 8) & 0xff;
+		CDB[13] = alloc_len & 0xff;
+		CDB[14] = 0;				/* CACHE bit clear */
+		CDB[15] = 0;				/* control */
+
+		slow_bzero((char *)sense, sizeof(RequestSense_T));
+		if (SCSI_ExecuteCommand(fd, Input, &CDB, 16, buffer, alloc_len, sense) != 0)
+		{
+			free(buffer);
+			return NULL;
+		}
+
+		/* The first 4 bytes are AVAILABLE DATA, not counting themselves. */
+		available = ((unsigned long)buffer[0] << 24) +
+					((unsigned long)buffer[1] << 16) +
+					((unsigned long)buffer[2] <<  8) +
+					buffer[3];
+
+		if (available > MAM_MAX_BUFFER_SIZE - 4)
+			available = MAM_MAX_BUFFER_SIZE;
+		else
+			available += 4;
+
+		if (available <= (unsigned long)alloc_len || pass > 0)
+			break;
+
+		free(buffer);
+		alloc_len = available;
+	}
+
+	*length = available < (unsigned long)alloc_len ? (int)available : alloc_len;
+	return buffer;
+}
+
+static void FreeMAMList(struct mam_list *list)
+{
+	free(list->id);
+	free(list->printed);
+	free(list);
+}
+
+/* ATTRIBUTE LIST: the 2 byte identifiers of the attributes that exist. */
+static struct mam_list *RequestMAMList(DEVICE_TYPE fd, RequestSense_T *sense)
+{
+	struct mam_list *list;
+	unsigned char *data;
+	int length, i;
+
+	data = RequestReadAttribute(fd, MAM_ATTRIBUTE_LIST, 0, &length, sense);
+	if (data == NULL)
+		return NULL;
+
+	list = xzmalloc(sizeof(struct mam_list));
+	list->count = length > 4 ? (length - 4) / 2 : 0;
+	list->id = xzmalloc((list->count + 1) * sizeof(int));
+	list->printed = xzmalloc(list->count + 1);
+
+	for (i = 0; i < list->count; i++)
+		list->id[i] = (data[4 + i * 2] << 8) + data[5 + i * 2];
+
+	free(data);
+	return list;
+}
+
+/* Print the attributes in ATTRIBUTE VALUES parameter data that we have not
+ * printed already and return how many. An attribute is only accepted if it
+ * fits, comes after the one before it and is in the list (if we have a list).
+ * We stop at the first attribute that is not as we can no longer tell where
+ * the next attribute starts.
+ */
+static int ParseMAMAttributes(unsigned char *data, int length, struct mam_list *list)
+{
+	int offset = 4;
+	int previous = -1;
+	int printed = 0;
+	int id, format, attr_len, i;
+
+	while (offset + 5 <= length)
+	{
+		id = (data[offset] << 8) + data[offset + 1];
+		format = data[offset + 2] & 0x03;
+		attr_len = (data[offset + 3] << 8) + data[offset + 4];
+
+		if (attr_len > length - offset - 5 || id <= previous)
+			break;
+
+		i = 0;
+		if (list != NULL)
+		{
+			for (i = 0; i < list->count && list->id[i] != id; i++)
+				;
+			if (i == list->count)
+				break;
+		}
+
+		if (list == NULL || !list->printed[i])
+		{
+			PrintMAMAttribute(id, format, &data[offset + 5], attr_len);
+			if (list != NULL)
+				list->printed[i] = 1;
+			printed++;
+		}
+
+		previous = id;
+		offset += 5 + attr_len;
+	}
+
+	return printed;
+}
+
+static void ReportMAM(DEVICE_TYPE fd)
+{
+	RequestSense_T sense;
+	struct mam_list *list;
+	unsigned char *data;
+	int length, i;
+
+	list = RequestMAMList(fd, &sense);
+
+	if (list == NULL)
+	{
+		/* Not ready (no cartridge) or no READ ATTRIBUTE at all means no
+		 * MAM. Otherwise the drive may just not support ATTRIBUTE LIST,
+		 * so try reading the values from the start.
+		 */
+		if (sense.ErrorCode != SENSE_CURRENT || sense.SenseKey != 0x05 ||
+			sense.AdditionalSenseCode == 0x20)
+		{
+			return;
+		}
+
+		data = RequestReadAttribute(fd, MAM_ATTRIBUTE_VALUES, 0, &length, &sense);
+		if (data != NULL)
+		{
+			ParseMAMAttributes(data, length, NULL);
+			free(data);
+		}
+		return;
+	}
+
+	/* Each pass must print something new */
+	for (;;)
+	{
+		for (i = 0; i < list->count && list->printed[i]; i++)
+			;
+		if (i == list->count)
+			break;
+
+		data = RequestReadAttribute(fd, MAM_ATTRIBUTE_VALUES, list->id[i],
+									&length, &sense);
+		if (data == NULL)
+			break;
+
+		if (ParseMAMAttributes(data, length, list) == 0)
+		{
+			free(data);
+			break;
+		}
+		free(data);
+	}
+
+	FreeMAMList(list);
+}
+
 static void ReportSerialNumber(DEVICE_TYPE fd)
 {
 	/*	Actually ignore a bad sense reading, like might happen if the
@@ -916,28 +1499,71 @@ void ReadPosition(DEVICE_TYPE fd)
  * is currently ready to read or write.
  */
 
-int TestUnitReady(DEVICE_TYPE fd)
+/* The sense data is returned so the caller can tell why the unit is not
+ * ready.
+ */
+int TestUnitReady(DEVICE_TYPE fd, RequestSense_T *sense)
 {
-	RequestSense_T sense;
 	CDB_T CDB;
 	unsigned char buffer[6];
+	int tries;
 
-	CDB[0] = 0x00;		/* TEST_UNIT_READY */
-	CDB[1] = 0;
-	CDB[2] = 0;
-	CDB[3] = 0;			/* 1-5 all unused. */
-	CDB[4] = 0;
-	CDB[5] = 0;
-
-	slow_bzero((char *)&sense,sizeof(RequestSense_T));
-	if (SCSI_ExecuteCommand(fd,Input,&CDB,6,buffer,0,&sense)!=0)
+	for (tries = 0; tries < 2; tries++)
 	{
-		printf("Ready: no\n");
-		return 0;
+		CDB[0] = 0x00;		/* TEST_UNIT_READY */
+		CDB[1] = 0;
+		CDB[2] = 0;
+		CDB[3] = 0;			/* 1-5 all unused. */
+		CDB[4] = 0;
+		CDB[5] = 0;
+
+		slow_bzero((char *)sense,sizeof(RequestSense_T));
+		if (SCSI_ExecuteCommand(fd,Input,&CDB,6,buffer,0,sense)==0)
+		{
+			printf("Ready: yes\n");
+			return 1;
+		}
+
+		/* NO SENSE or RECOVERED ERROR: the command completed. */
+		if (sense->ErrorCode == SENSE_CURRENT && sense->SenseKey <= 0x01)
+		{
+			printf("Ready: yes\n");
+			return 1;
+		}
+
+		/* A UNIT ATTENTION (e.g. a cartridge was just loaded) or an error
+		 * from an earlier command was reported instead of running the
+		 * command, so try it once more.
+		 */
+		if (sense->ErrorCode != SENSE_DEFERRED &&
+			(sense->ErrorCode != SENSE_CURRENT || sense->SenseKey != 0x06))
+		{
+			break;
+		}
 	}
 
-	printf("Ready: yes\n");
-	return 1;
+	printf("Ready: no\n");
+	return 0;
+}
+
+/* Can the MAM be read although the unit is not ready? 02/3A04 (IBM,
+ * Quantum) and 02/0402 (HPE) mean the cartridge is seated but not loaded.
+ * We do not try otherwise, as some drives return the attributes of the
+ * last cartridge after it has been removed.
+ */
+static int MAMAccessible(RequestSense_T *sense)
+{
+	/* NOT READY, for this command rather than an earlier one */
+	if (sense->ErrorCode != SENSE_CURRENT || sense->SenseKey != 0x02)
+		return 0;
+
+	if (sense->AdditionalSenseCode == 0x3a && sense->AdditionalSenseCodeQualifier == 0x04)
+		return 1;
+
+	if (sense->AdditionalSenseCode == 0x04 && sense->AdditionalSenseCodeQualifier == 0x02)
+		return 1;
+
+	return 0;
 }
 
 /* We write a filemarks of 0 before going to grab position, in order
@@ -991,6 +1617,7 @@ static void ReportIDLun(DEVICE_TYPE fd)
 int main(int argc, char **argv)
 {
 	DEVICE_TYPE fd;
+	RequestSense_T sense;
 	char *filename;
 
 	argv0=argv[0];
@@ -1019,13 +1646,18 @@ int main(int argc, char **argv)
 #endif
 
 	/* okay, we should only report position if the unit is ready :-(. */
-	if (TestUnitReady(fd))
+	if (TestUnitReady(fd, &sense))
 	{
 		ReportCompressionPage(fd); 
 		ReadPosition(fd); 
 		ReportTapeCapacity(fd);		/* only if we have it */
 		ReportConfigPage(fd);		/* only valid if unit is ready. */
 		ReportPartitionPage(fd); 
+		ReportMAM(fd);			/* cartridge memory lines go last */
+	}
+	else if (MAMAccessible(&sense))
+	{
+		ReportMAM(fd);
 	}
 
 	exit(0);

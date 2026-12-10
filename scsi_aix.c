@@ -96,6 +96,15 @@ int SCSI_ExecuteCommand(DEVICE_TYPE DeviceFD,
 	char sbyte;
 	scmd_t scmd;
 
+	/* The GSC driver only takes CDBs of up to 12 bytes.  (Newer AIX has a
+	 * native 16 byte passthrough, struct sc_iocmd16cdb, not used here.)
+	 */
+	if (CDB_Length > 12)
+	{
+		memset(RequestSense, 0, sizeof(RequestSense_T));
+		return -1;
+	}
+
 #ifdef DEBUG_SCSI
 	fprintf(stderr,"------CDB--------\n");
 	SCSI_DumpBuffer(CDB_Length,(char *)CDB);

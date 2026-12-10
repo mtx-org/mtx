@@ -1,6 +1,7 @@
 .\" tapeinfo.1  Document copyright 2000 Eric Lee Green
 .\"  Program Copyright 2000 Eric Lee Green <eric@badtux.org>
 .\"  Copyright 2007-2008 by Robert Nelson <robertn@the-nelsons.org>
+.\"  Copyright 2026 Red Hat
 .\"
 .\" This is free documentation; you can redistribute it and/or
 .\" modify it under the terms of the GNU General Public License as
@@ -44,6 +45,20 @@ Do be aware that 'tapeinfo' is not a substitute for your operating system's
 own 'mt' or similar tape driver control program. It is intended to supplement,
 not replace, programs like 'mt' that access your operating system's tape
 driver in order to report or set information.
+.P
+If the cartridge has medium auxiliary memory (MAM), the memory chip in
+LTO and some other cartridges, 'tapeinfo' also reports its attributes
+using the READ ATTRIBUTE command. These lines come last and start with
+'Cartridge', e.g.
+.B CartridgeLoadCount
+or
+.BR CartridgeSerialNumber .
+Capacities and byte counts are in units of 1048576 bytes (MiB).
+Attributes that 'tapeinfo' does not know, or whose value is not the
+expected size, are shown in hexadecimal, unknown ones as
+.BR CartridgeAttribute[0x nnnn ].
+The MAM is read when the drive is ready, or when the cartridge is seated
+but not loaded. 'tapeinfo' only reads the MAM, it never writes to it.
 .SH OPTIONS
 The first argument, given following
 .B -f
@@ -62,7 +77,12 @@ will tell you what SCSI devices you have.
 .SH BUGS AND LIMITATIONS
 .P
 This program has only been tested on Linux with a limited number of
-tape drives (HP DDS4, Seagate AIT, IBM LTO-6).
+tape drives (HP DDS4, Seagate AIT, IBM LTO-6, Quantum LTO-3).
+.P
+Reading the medium auxiliary memory needs a SCSI passthrough that can send
+16 byte commands. It is not reported on IRIX, on AIX (the GSC driver is
+limited to 12 byte commands), or on Linux kernels without the SG_IO
+interface.
 .P
 .SH AVAILABILITY
 .B tapeinfo
